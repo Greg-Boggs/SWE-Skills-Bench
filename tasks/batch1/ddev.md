@@ -1,0 +1,1 @@
+Install the pathauto module.

@@ -374,3 +374,57 @@ class Timer:
 
     def __exit__(self, *args):
         self.stop()
+
+
+# --------------------------------------------------------------------------- #
+# Per-skill environment extras (docker backend). Used by skills that need more
+# than a cloned repo, e.g. the ddev skill: host Docker socket, a project dir
+# bind-mounted at its host path, a non-root setup user, the raw prompt.
+#
+#   environment:
+#     network_mode: host            # overrides global.network_mode
+#     workdir: ${PROJECT_DIR}/...   # agent cwd + setup/eval dir when repo.url is null
+#     volumes: ["host:container[:ro]", ...]
+#     setup_user: dev               # user for setup_commands (default: image user)
+#     raw_prompt: true              # send the task text without the harness prefix
+#
+# ${PROJECT_DIR} (default: the current directory) and other ${VARS} expand in
+# workdir, volumes and env_vars.
+# --------------------------------------------------------------------------- #
+def _expand(value: Any) -> Any:
+    if isinstance(value, str):
+        os.environ.setdefault("PROJECT_DIR", os.getcwd())
+        return os.path.expandvars(value)
+    if isinstance(value, list):
+        return [_expand(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _expand(v) for k, v in value.items()}
+    return value
+
+
+def expand_skill_environment(env_config: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of a skill's `environment` with ${VARS} expanded."""
+    out = dict(env_config or {})
+    for key in ("workdir", "volumes", "env_vars"):
+        if key in out:
+            out[key] = _expand(out[key])
+    return out
+
+
+def parse_volume_specs(specs: Optional[list]) -> Dict[str, Dict[str, str]]:
+    """["/a:/b", "/c:/d:ro"] -> docker SDK volumes {"/a": {"bind": "/b", "mode": "rw"}, ...}.
+
+    Creates missing host directories first, so Docker does not create them
+    as root-owned directories.
+    """
+    volumes: Dict[str, Dict[str, str]] = {}
+    for spec in specs or []:
+        parts = spec.split(":")
+        if len(parts) not in (2, 3):
+            raise ValueError(f"bad volume spec {spec!r}: expected host:container[:ro|rw]")
+        host, container = parts[0], parts[1]
+        mode = parts[2] if len(parts) == 3 else "rw"
+        if not os.path.exists(host):
+            os.makedirs(host, exist_ok=True)
+        volumes[host] = {"bind": container, "mode": mode}
+    return volumes

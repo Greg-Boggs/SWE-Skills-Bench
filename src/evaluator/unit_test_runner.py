@@ -309,8 +309,14 @@ class UnitTestRunner(BaseEvaluator):
 
         # Extract failed test names — only keep entries containing '::' (real test IDs)
         # to avoid capturing noise like '[' from progress indicators (e.g. "FAILED [100%]")
-        failed_test_pattern = r"FAILED\s+(\S+::\S+)"
-        result["failed_tests"] = re.findall(failed_test_pattern, clean_output)[:10]
+        # Two line shapes name a failed test: -v progress lines end with it
+        # ("test_x.py::test_a FAILED [ 50%]") and short-summary lines start with it
+        # ("FAILED test_x.py::test_a - Assert..."; absent when -r drops "f").
+        # The old unanchored r"FAILED\s+(\S+::\S+)" read a progress line's FAILED
+        # and captured the NEXT line's test id.
+        failed = re.findall(r"^(\S+::\S+)\s+FAILED\b", clean_output, re.MULTILINE)
+        failed += re.findall(r"^FAILED\s+(\S+::\S+)", clean_output, re.MULTILINE)
+        result["failed_tests"] = list(dict.fromkeys(failed))[:10]
 
         # Capture WHY tests skipped/errored (reason lines) — the report otherwise only
         # keeps counts, making it impossible to tell an infra failure (missing toolchain)

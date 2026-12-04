@@ -6,7 +6,7 @@
 #
 # Env vars:
 #   SKILL_MODE        all|none|one (required)
-#   BATCH             batchN, N in 1..10 (default batch1)
+#   BATCH             batchN (default batch1); the ddev skill has batch1..batch25
 #   ONLY_SKILLS       comma-separated skill ids
 #   ONLY_SKILLS_FILE  path to a file with one skill id per line (preferred for multi-skill)
 #   FORCE_RERUN       true to wipe the completion marker first
@@ -32,13 +32,25 @@ esac
 
 PROJECT_DIR="${PROJECT_DIR:-$(pwd)}"
 ENV_NAME="${CONDA_ENV:-swe-skills-bench}"
+# Container backend: enroot (HPC, what the paper used) or docker. Auto-detect, override with
+# SWE_CONTAINER_BACKEND=docker|enroot. Docker needs the CLI-baked images from
+# scripts/build_docker_images.sh (the docker equivalent of the -cli2168 .sqsh files).
+if [[ -z "${SWE_CONTAINER_BACKEND:-}" ]]; then
+    if command -v enroot >/dev/null 2>&1; then SWE_CONTAINER_BACKEND=enroot; else SWE_CONTAINER_BACKEND=docker; fi
+fi
+export SWE_CONTAINER_BACKEND
+# Default: on only if a CCR config exists (it is only needed for non-Anthropic models).
+if [[ -z "${SWE_LOCAL_CCR:-}" ]]; then
+    if [[ -f "$HOME/.claude-code-router/config.json" ]]; then SWE_LOCAL_CCR=1; else SWE_LOCAL_CCR=0; fi
+fi
+export SWE_LOCAL_CCR
 export SWE_ENROOT_IMAGE_CACHE="${SWE_ENROOT_IMAGE_CACHE:-$PROJECT_DIR/data/enroot-images}"
 export SWE_FRESH_CONTAINER=1
 
 # SWE_ISOLATE_ENROOT=1 → give this job its OWN enroot state (data/shared/pid/runtime), keyed by
 # RUN_ID, so MULTIPLE benchmark runs can pack onto ONE node WITHOUT the node-level enroot
 # state collision that poisons skill registration. Big rootfs -> shared FS; pids/runtime -> local tmp.
-if [[ "${SWE_ISOLATE_ENROOT:-0}" == "1" ]]; then
+if [[ "${SWE_ISOLATE_ENROOT:-0}" == "1" && "$SWE_CONTAINER_BACKEND" == "enroot" ]]; then
     # SWE_ISOLATE_ROOT overrides where per-run rootfs live. Default (home) has a SMALL quota:
     # 6 concurrent jobs unpacking rootfs there blew it (ENOSPC across 4 nodes, 2026-07-15).
     # Point it at a large-quota filesystem for multi-job packing.
@@ -61,6 +73,11 @@ if [[ "$ENV_NAME" != "none" ]] && command -v conda >/dev/null 2>&1; then
     conda activate "$ENV_NAME"
 fi
 
+# Fall back to the project virtualenv (python3 -m venv .venv; pip install -r requirements.txt).
+if [[ -f "$PROJECT_DIR/.venv/bin/activate" ]] && ! python -c 'import yaml, docker' >/dev/null 2>&1; then
+    source "$PROJECT_DIR/.venv/bin/activate"
+fi
+
 # Sanity: the requested batch must have its task + test files on disk.
 if [[ ! -d "tasks/$BATCH" || ! -d "tests/$BATCH" ]]; then
     echo "ERROR: batch '$BATCH' missing tasks/ or tests/ dir" >&2; exit 1
@@ -75,6 +92,27 @@ cfg.setdefault("global", {})["batches"] = ["$BATCH"]
 cfg["global"]["active_batch"] = "$BATCH"
 cache = os.environ.get("SWE_ENROOT_IMAGE_CACHE", "")
 agent = (os.environ.get("AGENT") or "claude").lower()
+if os.environ.get("SWE_CONTAINER_BACKEND") == "docker":
+    import subprocess
+    cfg["global"]["container_backend"] = "docker"
+    if os.environ.get("SWE_LOCAL_CCR") == "1":
+        # CCR listens on host loopback; enroot shares the host netns, docker needs host networking.
+        cfg["global"]["network_mode"] = "host"
+    def have(img):
+        return subprocess.run(["docker", "image", "inspect", img], capture_output=True).returncode == 0
+    for s in cfg.get("skills", []):
+        img = s.get("environment", {}).get("base_image", "")
+        if not img:
+            continue
+        repo, _, tag = img.partition(":")
+        up = f"{repo}-cli2168:{tag or 'latest'}"
+        if have(up):
+            s["environment"]["base_image"] = up
+        elif not have(img):
+            print(f"WARN: {s.get('id')}: neither {up} nor {img} exists locally; run scripts/build_docker_images.sh")
+    with open("$TMP_CFG", "w") as f:
+        yaml.safe_dump(cfg, f)
+    raise SystemExit(0)
 def sqsh(img): return os.path.join(cache, img.replace("/", "+").replace(":", "+") + ".sqsh")
 for s in cfg.get("skills", []):
     img = s.get("environment", {}).get("base_image", "")
@@ -107,7 +145,7 @@ echo "  Job:       run $RUN_ID   Node: $(hostname)"
 echo "  BATCH:     $BATCH   SkillMode: $SKILL_MODE (suffix=$SUFFIX)"
 echo "  Config:    $TMP_CFG (from benchmark_config.yaml)"
 echo "  Model:     ${ANTHROPIC_DEFAULT_SONNET_MODEL:-(from .env)}"
-echo "  Enroot:    $(enroot version 2>/dev/null)"
+echo "  Backend:   $SWE_CONTAINER_BACKEND $(enroot version 2>/dev/null || true)"
 echo "=================================================="
 
 COMPLETION_FILE="outputs/reports/${AGENT}/${MODEL_NAME}/$BATCH/.batch_run_completed_use-skill-${SUFFIX}.txt"
@@ -138,7 +176,7 @@ fi
 # short-circuit guard (0-assistant-turn retry) lives inside --eval-after too.
 # Node-local CCR gateway (isolated per run); exports ANTHROPIC_BASE_URL=127.0.0.1.
 # Replaces the crash-prone shared login-node CCR. See scripts/lib_local_ccr.sh.
-if [[ "${SWE_LOCAL_CCR:-1}" == "1" ]]; then
+if [[ "${SWE_LOCAL_CCR}" == "1" ]]; then
     source "$PROJECT_DIR/scripts/lib_local_ccr.sh"
 fi
 
@@ -182,8 +220,16 @@ echo "=== Interaction + immediate eval (mode=$SKILL_MODE, --eval-after) ==="
 python run_all_skills.py --skill-mode "$SKILL_MODE" --eval-after $RESUME_FLAG $ONLY_FLAG --config "$TMP_CFG" || true
 
 echo; echo "=== Safety cleanup (containers already removed per-skill by --eval-after) ==="
+if [[ "$SWE_CONTAINER_BACKEND" == "docker" ]]; then
+    for c in $(docker ps -a --format '{{.Names}}' | grep -E "^benchmark_${AGENT}_${BATCH}_.*_use-skill-${SUFFIX}_.*${MODEL_NAME}$" || true); do
+        echo "removing $c"; docker rm -f "$c" >/dev/null 2>&1 || true
+    done
+    # ddev skill: the agent's DDEV project runs on the host Docker; stop it (only
+    # ddevbench's containers, by label). The next run's setup resets it anyway.
+    docker ps -q --filter label=com.ddev.site-name=ddevbench | xargs -r docker stop >/dev/null 2>&1 || true
+fi
 pattern="^benchmark_${AGENT}_${BATCH}_.*_use-skill-${SUFFIX}_.*${MODEL_NAME}$"
-for c in $(enroot list 2>/dev/null | grep -E "$pattern" || true); do
+for c in $([[ "$SWE_CONTAINER_BACKEND" == "enroot" ]] && enroot list 2>/dev/null | grep -E "$pattern" || true); do
     echo "removing $c"; enroot remove -f "$c" 2>&1 | tail -1 || true
     rm -rf "/tmp/enroot-shared/$c" "/tmp/enroot-pids/$c.pid" "/tmp/enroot-pids/$c.log"
 done

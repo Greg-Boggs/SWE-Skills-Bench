@@ -257,7 +257,12 @@ async def _run_evaluation(
                 repo_name = repo_name[:-4]
             repo_dir = f"{workspace_dir}/{repo_name}"
         else:
-            repo_dir = workspace_dir
+            # No repo: a skill whose setup builds its project in `workdir` (ddev).
+            from src.utils import expand_skill_environment
+            repo_dir = (
+                expand_skill_environment(skill_config.get("environment", {})).get("workdir")
+                or workspace_dir
+            )
 
         _log(f"Using repo directory: {repo_dir}")
 

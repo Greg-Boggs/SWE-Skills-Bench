@@ -4,6 +4,8 @@ Utility functions and helper classes.
 """
 
 from .helpers import (
+    expand_skill_environment,
+    parse_volume_specs,
     load_yaml_config,
     save_json_report,
     get_timestamp,
@@ -24,6 +26,8 @@ from .container_utils import (
 )
 
 __all__ = [
+    "expand_skill_environment",
+    "parse_volume_specs",
     "load_yaml_config",
     "save_json_report",
     "get_timestamp",

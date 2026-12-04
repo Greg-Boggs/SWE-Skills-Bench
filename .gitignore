@@ -5,6 +5,7 @@
 # Python
 __pycache__/
 *.pyc
+.pytest_cache/
 
 # IDE
 .vscode/
@@ -14,8 +15,9 @@ __pycache__/
 
 # Claude Code runtime (host-local, not source)
 .claude-default/
+.claude/settings.local.json
 
-# Large data: enroot sqsh images under data/.
+# Large data: enroot sqsh images and the DDEV fixture (scripts/build_ddev_fixture.sh)
 data/
 
 # Generated outputs (run reports, API traces, run logs)
@@ -25,3 +27,9 @@ reports/
 claude_process/
 tmp_config/
 _tmp_config_*.yaml
+
+# Local virtualenv
+.venv/
+
+# Host ddev binary copied in by scripts/build_ddev_image.sh
+docker/ddev/bin/

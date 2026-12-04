@@ -23,6 +23,8 @@ from ..utils import (
     get_container_skill_name,
     get_active_batch,
     get_resolved_tasks_dir,
+    expand_skill_environment,
+    parse_volume_specs,
 )
 
 logger = get_logger(__name__)
@@ -290,7 +292,7 @@ To fix this issue:
         log_section("Environment Setup")
         self._transition_to(LifecycleStage.ENV_SETUP)
 
-        env_config = self.skill_config.get("environment", {})
+        env_config = expand_skill_environment(self.skill_config.get("environment", {}))
         global_config = self.config.get("global", {})
 
         # Prepare container configuration
@@ -307,7 +309,7 @@ To fix this issue:
             "credentials": os.path.join(str(Path.home()), ".claude", ".credentials.json"),
         }
 
-        volumes = {}
+        volumes = parse_volume_specs(env_config.get("volumes"))
 
         container_config = ContainerConfig(
             image=self._resolve_image(env_config.get("base_image", "python:3.10")),
@@ -320,7 +322,8 @@ To fix this issue:
                 agent=get_agent_name(),
             ),
             working_dir=global_config.get("workspace_dir", "/workspace"),
-            network_mode=global_config.get("network_mode", "none"),
+            network_mode=env_config.get("network_mode")
+            or global_config.get("network_mode", "none"),
             cpus=float(limits.get("cpus", 4)),
             memory=limits.get("memory", "16g"),
             env_vars={
@@ -337,6 +340,9 @@ To fix this issue:
                 # pointed at a gateway (litellm translation proxy, or a logging proxy).
                 **({"ANTHROPIC_BASE_URL": os.environ["ANTHROPIC_BASE_URL"]}
                    if os.environ.get("ANTHROPIC_BASE_URL") else {}),
+                # Direct Anthropic API key (Claude Console), sent as X-Api-Key.
+                **({"ANTHROPIC_API_KEY": os.environ["ANTHROPIC_API_KEY"]}
+                   if os.environ.get("ANTHROPIC_API_KEY") else {}),
                 # Gateway auth token (litellm master_key) for the base-URL case.
                 **({"ANTHROPIC_AUTH_TOKEN": os.environ["ANTHROPIC_AUTH_TOKEN"]}
                    if os.environ.get("ANTHROPIC_AUTH_TOKEN") else {}),
@@ -370,6 +376,9 @@ To fix this issue:
             await self._clone_repository(
                 repo_url, commit, repo_config.get("sparse_checkout")
             )
+        elif env_config.get("workdir"):
+            # No repo to clone: the skill's setup builds the project in workdir.
+            self.repo_dir = env_config["workdir"]
 
         # Execute the skill's environment setup_commands (dependency installs, toolchain
         # fetches). These were defined in config but NEVER run in the enroot flow, leaving
@@ -382,16 +391,18 @@ To fix this issue:
         Some configs hardcode `cd /workspace/<skill-id> && ...`, but repos clone to
         /workspace/<repo-name>; strip that leading cd and run from the real repo_dir.
         """
-        cmds = self.skill_config.get("environment", {}).get("setup_commands", [])
+        env_config = expand_skill_environment(self.skill_config.get("environment", {}))
+        cmds = env_config.get("setup_commands", [])
         if not cmds:
             return
+        setup_user = env_config.get("setup_user")
         repo_dir = self.repo_dir or "/workspace"
         setup_timeout = int(os.environ.get("SWE_SETUP_TIMEOUT", "1200"))
         self._log(f"Running {len(cmds)} environment setup_command(s) in {repo_dir}")
         for cmd in cmds:
             body = re.sub(r"^\s*cd\s+/workspace/\S+\s*&&\s*", "", cmd)
             res = self.docker_manager.execute_command(
-                f"cd {repo_dir} && {body}", timeout=setup_timeout
+                f"cd {repo_dir} && {body}", timeout=setup_timeout, user=setup_user
             )
             # A TIMEOUT is pathological — abort loudly rather than proceed with a
             # half-provisioned env that would silently produce a misleading score.
@@ -480,11 +491,29 @@ To fix this issue:
                 self._log(f"Error copying .claudeignore: {e}")
 
         # Copy .credentials.json (OAuth subscription credentials) if available
+        # Fallback only: an env credential (CLAUDE_CODE_OAUTH_TOKEN from
+        # `claude setup-token`, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN) wins.
+        # Copy ONLY the Claude login (`claudeAiOauth`): the file also holds MCP
+        # connector OAuth tokens (GitHub, Slack, ...) that must not reach a
+        # container where the agent runs with every permission.
+        env_cred = next((k for k in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
+                                     "ANTHROPIC_AUTH_TOKEN") if os.environ.get(k)), None)
         credentials_path = self._claude_config_files.get("credentials")
-        if credentials_path and os.path.exists(credentials_path):
+        if env_cred:
+            self._log(f"Using {env_cred} from the environment; not copying .credentials.json")
+        elif credentials_path and os.path.exists(credentials_path):
             try:
-                with open(credentials_path, "rb") as f:
-                    content = f.read()
+                with open(credentials_path, "r", encoding="utf-8") as f:
+                    oauth = json.load(f).get("claudeAiOauth")
+                if not oauth:
+                    raise ValueError("no claudeAiOauth entry (not logged in on this host?)")
+                if oauth.get("expiresAt", 0) < time.time() * 1000:
+                    self._log(
+                        "WARNING: the access token in ~/.claude/.credentials.json has expired; "
+                        "the agent will likely report 'Not logged in'. Run `claude setup-token` "
+                        "and set CLAUDE_CODE_OAUTH_TOKEN in .env instead (see README)."
+                    )
+                content = json.dumps({"claudeAiOauth": oauth}).encode()
                 success, msg = self.docker_manager.write_file_direct(
                     "/home/dev/.claude/.credentials.json", content
                 )
@@ -1038,6 +1067,9 @@ To fix this issue:
         proxy_config["skill_mode_suffix"] = self.skill_mode_suffix
         proxy_config["use_agent"] = self.use_agent
         proxy_config["batch"] = self.batch
+        proxy_config["raw_prompt"] = bool(
+            self.skill_config.get("environment", {}).get("raw_prompt")
+        )
         proxy_config.setdefault("metadata", {})["skill_id"] = self.skill_id
         if self.repo_dir:
             # Use the actual repository directory rather than /workspace

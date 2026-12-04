@@ -154,7 +154,10 @@ class ClaudeCodeProxy:
             "EndInstruction\n\n"
         )
 
-        if not task_content.startswith("INTERNAL_INSTRUCTION: DO_NOT_ASK_OR_PLAN"):
+        # raw_prompt (skill environment option): send the task exactly as a user
+        # would type it, e.g. a question, without the "modify files" prefix.
+        raw_prompt = bool(self.config.get("raw_prompt")) if self.config else False
+        if not raw_prompt and not task_content.startswith("INTERNAL_INSTRUCTION: DO_NOT_ASK_OR_PLAN"):
             task_content = instruction_prefix + task_content
 
         # When skill_mode == "one", explicitly invoke the bound skill via the
