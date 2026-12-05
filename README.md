@@ -81,26 +81,25 @@ On macOS, use `sed -i ''`. With an API key from the Claude Console, set `ANTHROP
 instead (billed per token). Through a gateway, set `ANTHROPIC_BASE_URL` and
 `ANTHROPIC_AUTH_TOKEN`. `.env` is gitignored, so the token stays on your machine.
 
-### Run a task
+### Run the bench
 
-Run one task in both arms:
-
-```bash
-set -a; . ./.env; set +a
-export AGENT=claude MODEL_NAME=claude-haiku-5-5 ANTHROPIC_DEFAULT_SONNET_MODEL=claude-haiku-5-5
-BATCH=batch2 SKILL_MODE=none ONLY_SKILLS=ddev bash scripts/run_batch.sh
-BATCH=batch2 SKILL_MODE=one  ONLY_SKILLS=ddev bash scripts/run_batch.sh
-```
-
-`SKILL_MODE=none` is the no-skill arm and `one` gives the agent the skill. Then summarize
-the latest run of every task and arm:
+`skillbench` runs every task twice, once without the skill and once with it, then prints
+how many runs passed all their hidden tests:
 
 ```bash
-python3 scripts/ddev_summary.py
+./skillbench                  # all tasks, both arms, once each
+./skillbench -t 1-5,9 -n 5    # tasks 1 to 5 and 9, five runs per arm
+./skillbench --no-skill -t 2  # only the arm without the skill
+./skillbench --skill-only     # only the arm with the skill
+./skillbench --list           # show the tasks
 ```
 
-If the agent's log says `Not logged in` and you launched from inside the Claude desktop
-app, unset its variable first: `env -u ANTHROPIC_BASE_URL bash scripts/run_batch.sh`.
+Pick the agent and model with `-a` and `-m` (default: `claude` and `claude-haiku-5-5`). It
+reads credentials from `.env`; use `-e` for another file. `./skillbench --help` lists every
+option. Each run takes one to three minutes.
+
+Each run gets a folder in `outputs/skillbench/` with `results.jsonl` (one line per run),
+`summary.txt`, and a log per run.
 
 ## Adding a task
 

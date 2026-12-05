@@ -6,7 +6,7 @@
 #
 # Env vars:
 #   SKILL_MODE        all|none|one (required)
-#   BATCH             batchN (default batch1); the ddev skill has batch1..batch25
+#   BATCH             batchN (default batch1). For the ddev skill, use ./skillbench instead.
 #   ONLY_SKILLS       comma-separated skill ids
 #   ONLY_SKILLS_FILE  path to a file with one skill id per line (preferred for multi-skill)
 #   FORCE_RERUN       true to wipe the completion marker first

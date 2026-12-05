@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""skillbench: run a skill's tasks with and without the skill, and compare.
+
+Each cell is one (task, arm, run). A cell starts a fresh agent container,
+gives the agent the task's prompt, then runs the task's hidden tests
+(scripts/run_batch.sh does the work). Results go to a run folder under
+outputs/skillbench/, and a pass-rate table prints at the end.
+
+Examples:
+  ./skillbench                         every task, both arms, once
+  ./skillbench -t 1-5,9 -n 5           tasks 1 to 5 and 9, five runs each
+  ./skillbench --skill-only -t 2       task 2 with the skill only
+  ./skillbench -a codex -m gpt-5.4-mini
+  ./skillbench --list                  show the tasks and their prompts
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import Counter, defaultdict
+from datetime import datetime
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+ARMS = {"none": ("none", "false"), "skill": ("one", "one")}  # arm -> (SKILL_MODE, report suffix)
+AUTH_KEYS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+             "CODEX_API_KEY", "OPENAI_API_KEY")
+
+
+def find_tasks(skill: str) -> dict[int, str]:
+    """{task number: prompt} for every tasks/batchN/<skill>.md with a hidden test."""
+    tasks = {}
+    for path in glob.glob(os.path.join(ROOT, "tasks", "batch*", f"{skill}.md")):
+        batch = os.path.basename(os.path.dirname(path))
+        n = int(batch[len("batch"):])
+        test = os.path.join(ROOT, "tests", batch, f"test_{skill}.py")
+        if os.path.isfile(test):
+            with open(path, encoding="utf-8") as fh:
+                tasks[n] = (fh.read().strip().splitlines() or [""])[0]
+    return dict(sorted(tasks.items()))
+
+
+def parse_tasks(spec: str, available: dict[int, str]) -> list[int]:
+    """'1-5,9' or 'batch3' -> [1, 2, 3, 4, 5, 9]."""
+    picked = []
+    for part in spec.replace(" ", "").split(","):
+        part = part.removeprefix("batch")
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = (int(x) for x in part.split("-", 1))
+            picked += range(lo, hi + 1)
+        else:
+            picked.append(int(part))
+    missing = [n for n in picked if n not in available]
+    if missing:
+        sys.exit(f"skillbench: no such task(s): {missing}. Try --list.")
+    return list(dict.fromkeys(picked))
+
+
+def read_env_file(path: str) -> dict[str, str]:
+    """KEY=VALUE lines; blank values, comments and `export ` prefixes are skipped."""
+    env = {}
+    if not os.path.isfile(path):
+        return env
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.removeprefix("export ").split("=", 1)
+            value = value.strip().strip("'\"")
+            if value:
+                env[key.strip()] = value
+    return env
+
+
+def build_env(args, file_env: dict[str, str]) -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(file_env)
+    # Auth comes from the env file when it has any. An ANTHROPIC_BASE_URL inherited
+    # from the shell (the Claude desktop app sets one) would make the harness
+    # drop the token and the agent would report "Not logged in".
+    if any(k in file_env for k in AUTH_KEYS) and "ANTHROPIC_BASE_URL" not in file_env:
+        env.pop("ANTHROPIC_BASE_URL", None)
+    env["AGENT"] = args.agent
+    env["MODEL_NAME"] = args.model
+    if args.agent == "claude":
+        env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = args.model
+    elif args.agent == "codex":
+        env["CODEX_MODEL"] = args.model
+    env["ONLY_SKILLS"] = args.skill
+    env["FORCE_RERUN"] = "true"
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def model_dir(model: str) -> str:
+    """Same sanitizing as src/utils/helpers.py get_model_name()."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", model) or "unknown-model"
+
+
+def find_report(args, task: int, suffix: str, since: float) -> str | None:
+    pattern = os.path.join(
+        ROOT, "outputs", "reports", args.agent, model_dir(args.model), f"batch{task}", "eval",
+        f"eval_report_{args.skill}_use-agent-true_use-skill-{suffix}_*.json")
+    fresh = [p for p in glob.glob(pattern) if os.path.getmtime(p) >= since]
+    return max(fresh, key=os.path.getmtime) if fresh else None
+
+
+def read_report(path: str) -> dict:
+    with open(path, encoding="utf-8") as fh:
+        ev = json.load(fh).get("evaluation_scores", {})
+    det = (ev.get("details") or [{}])[0].get("details", {}) or {}
+    total, passed = det.get("total", 0), det.get("passed", 0)
+    return {
+        "tests_passed": passed,
+        "tests_total": total,
+        "passed": bool(total) and passed == total,
+        "failed_tests": [t.split("::", 1)[-1] for t in det.get("failed_tests", [])],
+    }
+
+
+def run_cell(args, env, task, arm, run, log_dir) -> dict:
+    skill_mode, suffix = ARMS[arm]
+    log = os.path.join(log_dir, f"batch{task}-{arm}-run{run}.log")
+    cell_env = dict(env, BATCH=f"batch{task}", SKILL_MODE=skill_mode)
+    start = time.time()
+    with open(log, "w", encoding="utf-8") as fh:
+        proc = subprocess.run(["bash", os.path.join(ROOT, "scripts", "run_batch.sh")],
+                              cwd=ROOT, env=cell_env, stdout=fh, stderr=subprocess.STDOUT)
+    result = {"task": task, "arm": arm, "run": run, "seconds": round(time.time() - start),
+              "exit_code": proc.returncode, "log": os.path.relpath(log, ROOT)}
+    report = find_report(args, task, suffix, start - 1)
+    if report:
+        result.update(read_report(report), report=os.path.relpath(report, ROOT))
+    else:
+        result.update(passed=None, error="no eval report; see the log")
+    return result
+
+
+def summarize(results: list[dict], tasks: dict[int, str], arms: list[str]) -> str:
+    by = defaultdict(list)
+    for r in results:
+        by[(r["task"], r["arm"])].append(r)
+
+    def cell(rs):
+        done = [r for r in rs if r.get("passed") is not None]
+        if not rs:
+            return "-"
+        if not done:
+            return "error"
+        txt = f"{sum(r['passed'] for r in done)}/{len(done)}"
+        return txt + (f" ({len(rs) - len(done)} err)" if len(done) < len(rs) else "")
+
+    head = f"{'task':>4}  " + "".join(f"{'no skill' if a == 'none' else 'skill':>12}" for a in arms)
+    lines = ["Runs that passed every hidden test:", "", head + "  prompt"]
+    for n in sorted({r["task"] for r in results}):
+        row = f"{n:>4}  " + "".join(f"{cell(by[(n, a)]):>12}" for a in arms)
+        lines.append(f"{row}  {tasks.get(n, '')[:60]}")
+    lines.append("")
+    for a in arms:
+        rs = [r for r in results if r["arm"] == a and r.get("passed") is not None]
+        if rs:
+            fails = Counter(t for r in rs for t in r.get("failed_tests", []))
+            common = ", ".join(f"{t} x{c}" for t, c in fails.most_common(3)) or "none"
+            label = "no skill" if a == "none" else "skill"
+            lines.append(f"{label}: {sum(r['passed'] for r in rs)}/{len(rs)} runs passed; "
+                         f"most failed tests: {common}")
+    errs = [r for r in results if r.get("passed") is None]
+    if errs:
+        lines.append(f"{len(errs)} run(s) had no eval report (infra problem); see their logs.")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="skillbench", description=__doc__.split("\n\n")[0],
+        epilog="\n".join(__doc__.split("\n\n")[2:]),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-s", "--skill", default="ddev", help="skill to evaluate (default: ddev)")
+    ap.add_argument("-t", "--tasks", metavar="LIST",
+                    help="task numbers, e.g. 1-5,9 (default: all of the skill's tasks)")
+    ap.add_argument("-n", "--runs", type=int, default=1, metavar="N",
+                    help="runs per task and arm (default: 1)")
+    arm = ap.add_mutually_exclusive_group()
+    arm.add_argument("--no-skill", action="store_true", help="run only the arm without the skill")
+    arm.add_argument("--skill-only", action="store_true", help="run only the arm with the skill")
+    ap.add_argument("-a", "--agent", default="claude", help="coding agent: claude or codex (default: claude)")
+    ap.add_argument("-m", "--model", default="claude-haiku-5-5", help="model id (default: claude-haiku-5-5)")
+    ap.add_argument("-e", "--env-file", default=".env", metavar="PATH",
+                    help="credentials file to load (default: .env)")
+    ap.add_argument("-o", "--out", metavar="DIR",
+                    help="run folder (default: outputs/skillbench/<agent>_<model>_<time>)")
+    ap.add_argument("-l", "--list", action="store_true", help="list the skill's tasks and exit")
+    ap.add_argument("--dry-run", action="store_true", help="print the runs without starting them")
+    args = ap.parse_args(argv)
+
+    available = find_tasks(args.skill)
+    if not available:
+        ap.error(f"no tasks found for skill '{args.skill}' (tasks/batchN/{args.skill}.md)")
+    if args.list:
+        for n, prompt in available.items():
+            print(f"{n:>3}  {prompt}")
+        return 0
+    if args.runs < 1:
+        ap.error("--runs must be at least 1")
+
+    tasks = parse_tasks(args.tasks, available) if args.tasks else list(available)
+    arms = ["none"] if args.no_skill else ["skill"] if args.skill_only else ["none", "skill"]
+    cells = [(t, a, r) for r in range(1, args.runs + 1) for t in tasks for a in arms]
+
+    env_path = args.env_file if os.path.isabs(args.env_file) else os.path.join(ROOT, args.env_file)
+    file_env = read_env_file(env_path)
+    if not any(k in file_env or os.environ.get(k) for k in AUTH_KEYS):
+        print(f"skillbench: warning: no agent credentials in {args.env_file} or the environment; "
+              "see the README.", file=sys.stderr)
+
+    print(f"skill {args.skill}, agent {args.agent}, model {args.model}: {len(tasks)} task(s) x "
+          f"{len(arms)} arm(s) x {args.runs} run(s) = {len(cells)} run(s)")
+    if args.dry_run:
+        for i, (t, a, r) in enumerate(cells, 1):
+            print(f"[{i}/{len(cells)}] task {t:>2} {a:>5}  run {r}  {available[t]}")
+        return 0
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out = args.out or os.path.join(ROOT, "outputs", "skillbench",
+                                   f"{args.agent}_{model_dir(args.model)}_{stamp}")
+    log_dir = os.path.join(out, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    print(f"run folder: {os.path.relpath(out, ROOT)}")
+    env = build_env(args, file_env)
+
+    results = []
+    try:
+        for i, (t, a, r) in enumerate(cells, 1):
+            print(f"[{i}/{len(cells)}] task {t:>2} {a:>5}  run {r}  ", end="", flush=True)
+            res = run_cell(args, env, t, a, r, log_dir)
+            results.append(res)
+            with open(os.path.join(out, "results.jsonl"), "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(res) + "\n")
+            if res.get("passed") is None:
+                print(f"ERROR ({res['seconds']}s): {res['log']}")
+            else:
+                verdict = "pass" if res["passed"] else "FAIL"
+                failed = f"  failed: {', '.join(res['failed_tests'])}" if res["failed_tests"] else ""
+                print(f"{verdict} {res['tests_passed']}/{res['tests_total']} ({res['seconds']}s){failed}")
+    except KeyboardInterrupt:
+        print("\ninterrupted; summarizing the runs that finished")
+
+    if results:
+        summary = summarize(results, available, arms)
+        with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
+            fh.write(summary + "\n")
+        print("\n" + summary)
+        print(f"\nresults: {os.path.relpath(os.path.join(out, 'results.jsonl'), ROOT)}")
+    return 1 if any(r.get("passed") is None for r in results) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
